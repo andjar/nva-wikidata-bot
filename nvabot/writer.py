@@ -48,8 +48,9 @@ def build_claims_payload(entity: dict, actions: List[Action]) -> List[dict]:
                 raise KeyError(f"statement {cid} not found on {entity.get('id')}")
             claim = copy.deepcopy(index[cid])
             for q in ch["qualifiers"]:
+                existing_order = list(claim.get("qualifiers") or {})
                 claim.setdefault("qualifiers", {}).setdefault(q["property"], []).append(q)
-                order = claim.setdefault("qualifiers-order", [])
+                order = claim.setdefault("qualifiers-order", existing_order)
                 if q["property"] not in order:
                     order.append(q["property"])
             if ch["references"]:
@@ -84,6 +85,10 @@ class PywikibotWriter:
             return self._api.Request(site=self.repo, parameters=params, max_retries=self.max_retries).submit()
         except self._pwb.exceptions.MaxlagTimeoutError as e:
             raise ServerLagged(str(e)) from e
+        except self._pwb.exceptions.APIError as e:
+            if e.code == "maxlag":
+                raise ServerLagged(str(e)) from e
+            raise
 
     def _write_params(self, **params) -> dict:
         params["token"] = self.repo.tokens["csrf"]

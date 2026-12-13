@@ -105,9 +105,10 @@ def review_wikitext(state: State, max_rows: int, review_days: int = 30) -> str:
     ]
     for r in rows:
         item = f"{{{{Q|{r['qid']}}}}}" if str(r["qid"]).startswith("Q") else r["qid"]
-        value = str(r["value"]).replace("|", "{{!}}")
-        detail = str(r["detail"]).replace("|", "{{!}}")
+        value = " ".join(str(r["value"]).split()).replace("</nowiki", "&lt;/nowiki")
+        detail = " ".join(str(r["detail"]).split()).replace("|", "{{!}}")
+        subject = " ".join(str(r["subject"]).split()).replace("|", "{{!}}")
         lines += ["|-", f"| {item} || {r['kind']} || {_prop(r['prop'])} || <nowiki>{value}</nowiki> "
-                        f"|| {detail} || {r['subject']} || {r['last_seen'][:10]}"]
+                        f"|| {detail} || {subject} || {r['last_seen'][:10]}"]
     lines.append("|}")
     return "\n".join(lines) + "\n"

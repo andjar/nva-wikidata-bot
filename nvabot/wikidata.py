@@ -17,7 +17,7 @@ from .nva import make_session
 
 log = logging.getLogger("nvabot.wikidata")
 
-ENTITY_URI = re.compile(r"^https?://www\.wikidata\.org/entity/([QP]\d+)$")
+ENTITY_URI = re.compile(r"^https?://(?:www|test)\.wikidata\.org/entity/([QP]\d+)$")
 API_URLS = {"wikidata": "https://www.wikidata.org/w/api.php",
             "test": "https://test.wikidata.org/w/api.php"}
 
@@ -92,7 +92,11 @@ class WikidataReader:
             data = r.json()
             err = data.get("error", {})
             if err.get("code") == "maxlag":
-                delay = int(r.headers.get("Retry-After", 5)) * (attempt + 1)
+                try:
+                    base = int(float(r.headers.get("Retry-After", 5)))
+                except (TypeError, ValueError):
+                    base = 5
+                delay = max(1, base) * (attempt + 1)
                 log.info("maxlag, sleeping %ss", delay)
                 time.sleep(delay)
                 continue
@@ -153,9 +157,9 @@ class WikidataReader:
     def page_text(self, title: str) -> Optional[str]:
         data = self._api(action="query", prop="revisions", titles=title, rvprop="content", rvslots="main")
         pages = data.get("query", {}).get("pages") or []
-        if not pages or pages[0].get("missing"):
+        if not pages or pages[0].get("missing") or not pages[0].get("revisions"):
             return None
-        return pages[0]["revisions"][0]["slots"]["main"]["content"]
+        return pages[0]["revisions"][0].get("slots", {}).get("main", {}).get("content", "")
 
     # -- SPARQL
     def nva_person_map(self, prop: str) -> Tuple[Dict[str, str], List[Tuple[str, str, str]]]:

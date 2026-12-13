@@ -258,3 +258,71 @@ def test_point_in_time_on_current_employment():
     upd = [a for a in employer_actions(person_entity([dated])) if a.kind == "update_claim"]
     assert "P585" not in {q["property"] for q in upd[0].qualifiers}
     assert employer_actions(person_entity(), add_point_in_time=False)[0].claim.get("qualifiers", {}).get("P585") is None
+
+
+def test_deprecated_different_orcid_does_not_block_valid_orcid():
+    e = person_entity([claim(wb.string_snak("P496", "0000-0002-1694-233X"), rank="deprecated")])
+    acts = plan_person(e, PERSON, ctx())
+    assert kinds(acts) == [("add_claim", "P496")] and acts[0].value == "0000-0002-1825-0097"
+    # deprecated + normal copies of the same value: reference the normal one, do not skip as deprecated
+    normal = claim(wb.string_snak("P496", "0000-0002-1825-0097"))
+    mixed = person_entity([claim(wb.string_snak("P496", "0000-0002-1825-0097"), rank="deprecated"), normal])
+    acts = plan_person(mixed, PERSON, ctx())
+    assert kinds(acts) == [("add_reference", "P496")] and acts[0].claim_id == normal["id"]
+
+
+def test_deprecated_author_and_author_string_are_ignored():
+    dep_author = claim(wb.item_snak("P50", "Q11"), rank="deprecated")
+    dep_str = claim(wb.string_snak("P2093", "I. K. Bos-Haugen"), rank="deprecated",
+                    qualifiers=[wb.string_snak("P1545", "2")])
+    acts = plan_work(work_entity([dep_author, dep_str]), record(), ctx())
+    by_author = {(a.kind, a.value) for a in acts if a.prop == "P50"}
+    assert ("skip", "Q11") in by_author
+    assert ("add_reference", "Q11") not in by_author
+    assert ("convert_author_string", "Q1") not in by_author
+    assert ("add_claim", "Q1") in by_author
+
+
+def test_convert_author_string_strips_ref_hash_and_avoids_duplicate_nva_ref():
+    ext_ref = dict(wb.reference([wb.item_snak("P248", "Q5188229")]), hash="oldhash123")
+    s = claim(wb.string_snak("P2093", "I. K. Bos-Haugen"), qualifiers=[wb.string_snak("P1545", "2")],
+              references=[ext_ref])
+    acts = plan_work(work_entity([s]), record(), ctx())
+    conv = next(a for a in acts if a.kind == "convert_author_string")
+    assert "hash" not in conv.claim["references"][0]
+    assert len(conv.claim["references"]) == 2
+    # If P2093 already has an NVA reference, don't duplicate it
+    s2 = claim(wb.string_snak("P2093", "I. K. Bos-Haugen"), qualifiers=[wb.string_snak("P1545", "2")],
+               references=nva_ref())
+    conv2 = next(a for a in plan_work(work_entity([s2]), record(), ctx()) if a.kind == "convert_author_string")
+    assert len(conv2.claim["references"]) == 1
+
+
+def test_deprecated_unrelated_handle_and_title_do_not_block():
+    dep_handle = claim(wb.string_snak("P1184", "9999/other"), rank="deprecated")
+    dep_title = claim(wb.monolingual_snak("P1476", "Completely unrelated wrong title", "en"), rank="deprecated")
+    acts = plan_work(work_entity([dep_handle, dep_title]), record(), ctx())
+    assert ("add_claim", "P1184") in kinds(acts)
+
+
+def test_new_item_norwegian_macrolanguage_uses_mul_label():
+    c = create_ctx()
+    c.create.languages["no"] = "Q9043"
+    r = record()
+    r["entityDescription"]["language"] = "http://lexvo.org/id/iso639-3/nor"
+    a = plan_new_work(r, c, venue_qid="Q564954")
+    assert a.kind == "create_item"
+    assert "mul" in a.claim["labels"] and "no" not in a.claim["labels"]
+    title_claim = next(cl for cl in a.claim["claims"] if cl["mainsnak"]["property"] == "P1476")
+    assert wb.snak_value(title_claim["mainsnak"])["language"] == "no"
+    lang_claim = next(cl for cl in a.claim["claims"] if cl["mainsnak"]["property"] == "P407")
+    assert wb.snak_value(lang_claim["mainsnak"]) == "Q9043"
+
+
+def test_build_claims_payload_preserves_existing_qualifier_order():
+    dated = claim(wb.item_snak("P108", "Q34433"), qualifiers=[wb.time_snak("P580", "+2015-00-00T00:00:00Z", 9)])
+    dated.pop("qualifiers-order", None)
+    e = person_entity([dated])
+    upd = [a for a in employer_actions(e) if a.kind == "update_claim"]
+    payload = build_claims_payload(e, upd)
+    assert payload[0]["qualifiers-order"] == ["P580", "P2868"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import re
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, Dict
 
@@ -102,6 +103,12 @@ class Config:
                               "see https://meta.wikimedia.org/wiki/User-Agent_policy")
         if bot["site"] not in ("wikidata", "test"):
             raise ConfigError("bot.site must be 'wikidata' or 'test'")
+        unknown_props = set(self.raw["wikidata"].get("properties") or ()) - {f.name for f in fields(Props)}
+        if unknown_props:
+            raise ConfigError(f"unknown wikidata.properties keys: {', '.join(sorted(unknown_props))}")
+        unknown_policy = set(self.raw.get("policy") or ()) - {f.name for f in fields(Policy)}
+        if unknown_policy:
+            raise ConfigError(f"unknown policy keys: {', '.join(sorted(unknown_policy))}")
         for name, value in vars(self.props).items():
             if value is not None and not re.fullmatch(r"P\d+", str(value)):
                 raise ConfigError(f"wikidata.properties.{name}: {value!r} is not a property id")
@@ -110,8 +117,18 @@ class Config:
             if v is not None and not re.fullmatch(r"Q\d+", str(v)):
                 raise ConfigError(f"wikidata.{key}: {v!r} is not an item id")
         lim = self.raw["limits"]
-        if not isinstance(lim["max_edits_per_run"], int) or lim["max_edits_per_run"] < 1:
-            raise ConfigError("limits.max_edits_per_run must be a positive integer")
+        for key in ("max_edits_per_run", "unflagged_max_edits", "stop_check_every",
+                    "max_consecutive_failures", "max_consecutive_nva_errors", "max_consecutive_not_public"):
+            v = lim.get(key)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ConfigError(f"limits.{key} must be a positive integer")
+        ratio = lim.get("max_failure_ratio")
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 < ratio <= 1:
+            raise ConfigError("limits.max_failure_ratio must be in (0, 1]")
+        for key in ("lag_poll_seconds", "max_lag_wait_minutes"):
+            v = lim.get(key)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+                raise ConfigError(f"limits.{key} must be non-negative")
         qid_re = re.compile(r"Q\d+")
         for section in ("org_items", "positions"):
             for k, v in (self.raw.get(section) or {}).items():

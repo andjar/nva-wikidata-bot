@@ -1,6 +1,6 @@
-from nvabot.normalize import (handle_key, lexvo_to_wikidata, names_match, normalize_doi, normalize_handle,
-                              normalize_orcid, nva_date, title_similarity)
-from nvabot.nva import institution_number, person_id_from_uri, record_handles
+from nvabot.normalize import (handle_key, label_language, lexvo_to_wikidata, names_match, normalize_doi,
+                              normalize_handle, normalize_orcid, nva_date, title_similarity)
+from nvabot.nva import NvaClient, NvaError, institution_number, person_id_from_uri, record_handles
 
 from .fixtures import RECORD
 
@@ -63,16 +63,34 @@ def test_titles_and_dates():
     assert nva_date({"year": "2023"}, 2027) == ("+2023-00-00T00:00:00Z", 9)
     assert nva_date({"year": "2999"}, 2027) is None
     assert lexvo_to_wikidata("http://lexvo.org/id/iso639-3/nob") == "nb"
+    assert lexvo_to_wikidata("http://lexvo.org/id/iso639-3/nor") == "no"
+    assert label_language("no") == "mul"
+    assert label_language("nb") == "nb"
+    assert label_language(None, "mul") == "mul"
 
 
 def test_ids():
     assert person_id_from_uri("https://api.nva.unit.no/cristin/person/15120") == "15120"
     assert person_id_from_uri("https://evil.example/x") is None
     assert institution_number("https://api.nva.unit.no/cristin/organization/185.53.44.12") == "185"
+    assert institution_number({"id": "https://api.nva.unit.no/cristin/organization/194.0.0.0"}) == "194"
+
+
+def test_nva_request_exception_becomes_nva_error():
+    import pytest
+    import requests
+
+    class FailingSession:
+        def get(self, *a, **k):
+            raise requests.Timeout("timed out")
+
+    client = NvaClient("https://api.nva.unit.no", "test-ua", min_interval=0, session=FailingSession())
+    with pytest.raises(NvaError, match="request failed"):
+        client.person("15120")
 
 
 def test_current_lag_parsing():
-    from nvabot.wikidata import WikidataReader
+    from nvabot.wikidata import ENTITY_URI, WikidataReader
 
     class Resp:
         def __init__(self, data):
@@ -97,3 +115,6 @@ def test_current_lag_parsing():
     assert r.current_lag() == (7.0, "")
     r.session = Session({"batchcomplete": True, "query": {}})
     assert r.current_lag() == (0.0, "")
+    assert ENTITY_URI.match("https://test.wikidata.org/entity/Q42").group(1) == "Q42"
+    r._api = lambda **kw: {"query": {"pages": [{"title": "User:Bot/Stop"}]}}
+    assert r.page_text("User:Bot/Stop") is None

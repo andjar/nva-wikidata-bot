@@ -22,7 +22,7 @@ from datetime import date
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import wbjson as wb
-from .normalize import (clean_title, handle_key, lexvo_to_wikidata, names_match,
+from .normalize import (clean_title, handle_key, label_language, lexvo_to_wikidata, names_match,
                         normalize_doi, normalize_handle, normalize_orcid, nva_date,
                         title_similarity, wikidata_year)
 from .nva import institution_number, person_id_from_uri, record_doi, record_handles
@@ -210,16 +210,20 @@ def ensure_value(entity: dict, ctx: Context, mainsnak: dict, display: str,
         v = wb.main_value(c)
         if isinstance(v, str):
             existing.append((norm(v) or v, c))
-    for value, c in existing:
-        if value == target:
-            if c.get("rank") == "deprecated":
-                return [Action("skip", qid, prop, display, "value present with deprecated rank - not re-added")]
-            if ctx.policy.add_references_to_existing and not has_nva_reference(c, ctx):
-                return [Action("add_reference", qid, prop, display, "NVA reference for existing statement",
-                               claim_id=c["id"], reference=ref)]
+    matches = [c for value, c in existing if value == target]
+    live_matches = [c for c in matches if c.get("rank") != "deprecated"]
+    if live_matches:
+        if any(has_nva_reference(c, ctx) for c in live_matches):
             return [Action("skip", qid, prop, display, "already present")]
-    if existing and single:
-        others = ", ".join(sorted({str(v) for v, _ in existing}))
+        if ctx.policy.add_references_to_existing:
+            return [Action("add_reference", qid, prop, display, "NVA reference for existing statement",
+                           claim_id=live_matches[0]["id"], reference=ref)]
+        return [Action("skip", qid, prop, display, "already present")]
+    if matches:
+        return [Action("skip", qid, prop, display, "value present with deprecated rank - not re-added")]
+    active = [(v, c) for v, c in existing if c.get("rank") != "deprecated"]
+    if active and single:
+        others = ", ".join(sorted({str(v) for v, _ in active}))
         return [Action("conflict", qid, prop, display, f"Wikidata has a different value: {others}")]
     if unique:
         owners = set(ctx.value_owner(prop, target)) - {qid}
@@ -391,8 +395,8 @@ def metadata_agrees(entity: dict, record: dict, ctx: Context) -> Tuple[bool, str
     p = ctx.props
     ed = record.get("entityDescription") or {}
     nva_title = ed.get("mainTitle") or ""
-    wd_titles = [v.get("text", "") for v in (wb.main_value(c) for c in wb.claims(entity, p.title))
-                 if isinstance(v, dict)] + wb.labels(entity)
+    wd_titles = [v.get("text", "") for c in wb.claims(entity, p.title)
+                 if c.get("rank") != "deprecated" and isinstance((v := wb.main_value(c)), dict)] + wb.labels(entity)
     scores = [s for s in (title_similarity(nva_title, t) for t in wd_titles) if s is not None]
     if scores and max(scores) < ctx.policy.title_similarity_threshold:
         return False, f"title differs (best similarity {max(scores):.2f})"
@@ -453,14 +457,16 @@ def _plan_handle(entity: dict, record: dict, ctx: Context, ref: dict) -> List[Ac
     if not primary:
         return []
     record_keys = {handle_key(h) for h in record_handles(record)}
-    existing = {handle_key(wb.main_value(c)): c for c in wb.claims(entity, p.handle)
-                if isinstance(wb.main_value(c), str)}
-    if handle_key(primary) in existing:
+    existing_claims = [(handle_key(v), c) for c in wb.claims(entity, p.handle)
+                       if isinstance((v := wb.main_value(c)), str)]
+    all_keys = {k for k, _ in existing_claims if k}
+    active_keys = {k for k, c in existing_claims if k and c.get("rank") != "deprecated"}
+    if handle_key(primary) in all_keys:
         return ensure_value(entity, ctx, wb.string_snak(p.handle, primary), primary, handle_key, ref,
                             single=False, unique=True)
-    if record_keys & set(existing):
+    if record_keys & all_keys:
         return [Action("skip", qid, p.handle, primary, "item has a legacy handle of the same NVA record")]
-    if existing and not ctx.policy.add_handle_when_other_handle_present:
+    if active_keys and not ctx.policy.add_handle_when_other_handle_present:
         return [Action("proposal", qid, p.handle, primary, "item has an unrelated handle; NVA handle not added")]
     return ensure_value(entity, ctx, wb.string_snak(p.handle, primary), primary, handle_key, ref,
                         single=False, unique=True)
@@ -472,15 +478,22 @@ def plan_authors(entity: dict, record: dict, ctx: Context, ref: dict) -> List[Ac
     ed = record.get("entityDescription") or {}
     contributors = [c for c in ed.get("contributors") or []
                     if ((c.get("role") or {}).get("type") in ctx.author_roles)]
-    author_items = {}
+    author_items: Dict[str, List[dict]] = {}
+    deprecated_authors: Set[str] = set()
     for c in wb.claims(entity, p.author):
         v = wb.main_value(c)
-        if isinstance(v, str):
-            author_items[v] = c
+        if not isinstance(v, str):
+            continue
+        if c.get("rank") == "deprecated":
+            deprecated_authors.add(v)
+        else:
+            author_items.setdefault(v, []).append(c)
     strings = [(c, wb.main_value(c), (wb.qualifier_values(c, p.series_ordinal) or [None])[0])
-               for c in wb.claims(entity, p.author_name_string) if isinstance(wb.main_value(c), str)]
+               for c in wb.claims(entity, p.author_name_string)
+               if c.get("rank") != "deprecated" and isinstance(wb.main_value(c), str)]
     has_author_list = bool(author_items or strings)
     used_ordinals = {str(o) for c in wb.claims(entity, p.author) + wb.claims(entity, p.author_name_string)
+                     if c.get("rank") != "deprecated"
                      for o in wb.qualifier_values(c, p.series_ordinal) if o}
 
     actions: List[Action] = []
@@ -496,10 +509,15 @@ def plan_authors(entity: dict, record: dict, ctx: Context, ref: dict) -> List[Ac
         if author_qid == qid or author_qid in planned_items:
             continue
         if author_qid in author_items:
-            claim = author_items[author_qid]
-            if ctx.policy.add_references_to_existing and not has_nva_reference(claim, ctx):
+            live_claims = author_items[author_qid]
+            if ctx.policy.add_references_to_existing and not any(has_nva_reference(c, ctx) for c in live_claims):
                 actions.append(Action("add_reference", qid, p.author, author_qid,
-                                      "NVA reference for existing author", claim_id=claim["id"], reference=ref))
+                                      "NVA reference for existing author", claim_id=live_claims[0]["id"],
+                                      reference=ref))
+            continue
+        if author_qid in deprecated_authors:
+            actions.append(Action("skip", qid, p.author, author_qid,
+                                  "author present with deprecated rank - not re-added"))
             continue
         matches = [s for s in strings if s[0]["id"] not in used_string_claims and names_match(s[1], name)]
         if len(matches) > 1:
@@ -511,8 +529,10 @@ def plan_authors(entity: dict, record: dict, ctx: Context, ref: dict) -> List[Ac
             quals = [wb.string_snak(p.object_named_as, s_name)]
             if s_ord:
                 quals.insert(0, wb.string_snak(p.series_ordinal, str(s_ord)))
-            new = wb.statement(wb.item_snak(p.author, author_qid), quals,
-                               list(s_claim.get("references") or []) + [ref])
+            copied_refs = [{k: v for k, v in r.items() if k != "hash"} for r in (s_claim.get("references") or [])]
+            if not has_nva_reference(s_claim, ctx):
+                copied_refs.append(ref)
+            new = wb.statement(wb.item_snak(p.author, author_qid), quals, copied_refs)
             used_string_claims.add(s_claim["id"])
             planned_items.add(author_qid)
             if ctx.policy.convert_author_name_strings:
@@ -594,7 +614,7 @@ def plan_new_work(record: dict, ctx: Context, venue_qid: Optional[str] = None) -
     ref = work_reference(ctx, record)
     lang = lexvo_to_wikidata(ed.get("language"))
     year = date_[0][1:5]
-    label_lang = lang or cs.label_fallback_language
+    label_lang = label_language(lang, cs.label_fallback_language)
     data = {"labels": {label_lang: {"language": label_lang, "value": title[:250].strip()}},
             "descriptions": {}}
     if spec.get("en"):

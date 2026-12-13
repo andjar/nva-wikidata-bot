@@ -60,7 +60,9 @@ wikidata:
     retrieved: P813
     applicable_stated_in: P9073
     position_qualifier: P2868            # 'subject has role' qualifier on employer (P108)
+    start_time: P580
     end_time: P582
+    point_in_time: P585
     published_in: P1433
     volume: P478
     issue: P433
