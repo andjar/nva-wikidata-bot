@@ -50,7 +50,8 @@ class Runner:
             from .writer import PywikibotWriter
             self.writer = PywikibotWriter(bot["site"], bot.get("assert_user", True), lim["write_max_retries"])
         self.safety = Safety(self.reader, self.writer, live=live,
-                             max_edits=min(max_edits or lim["max_edits_per_run"], lim["max_edits_per_run"]),
+                             max_edits=(lim["max_edits_per_run"] if max_edits is None
+                                        else max(0, min(max_edits, lim["max_edits_per_run"]))),
                              stop_page=bot["stop_page"], stop_on_talk=bot["stop_on_talk_message"],
                              check_every=lim["stop_check_every"],
                              max_consecutive_failures=lim["max_consecutive_failures"],
@@ -213,35 +214,43 @@ class Runner:
                 self._remember(a)
             return
 
-    # ------------------------------------------------------------------ NVA person fetch
+    # ------------------------------------------------------------------ NVA fetch helpers
+    def _nva_not_public(self, qid: str, prop: str, value: str, subject: str,
+                        detail: str = "NVA profile not public (401)") -> None:
+        self._not_public_in_row += 1
+        self.counters["nva_profile_not_public"] += 1
+        self._record(Action("skip", qid, prop, value, detail), "seen", subject)
+        if self._not_public_in_row >= self.cfg["limits"]["max_consecutive_not_public"]:
+            raise CircuitOpen(f"{self._not_public_in_row} NVA requests in a row refused (401/403) - "
+                              "is NVA blocking the bot?")
+
+    def _nva_error(self, subject: str, err: Exception) -> None:
+        self._nva_errors_in_row += 1
+        self.counters["nva_errors"] += 1
+        log.warning("NVA error for %s: %s", subject, err)
+        if self._nva_errors_in_row >= self.cfg["limits"]["max_consecutive_nva_errors"]:
+            raise CircuitOpen(f"{self._nva_errors_in_row} NVA errors in a row - NVA may be down")
+
+    def _nva_ok(self) -> None:
+        self._nva_errors_in_row = 0
+        self._not_public_in_row = 0
+
     def _fetch_person(self, nid: str, qid: str = "") -> Optional[dict]:
         """Fetch one NVA person; a single bad response never aborts the run.
 
         Hidden profiles (401/403) are skipped. Many in a row, or repeated other errors, mean NVA is
         down or blocking us - then the run stops instead of hammering the API.
         """
-        lim = self.cfg["limits"]
         subject = f"NVA person {nid}"
         try:
             person = self.nva.person(str(nid))
         except NvaNotPublic:
-            self._not_public_in_row += 1
-            self.counters["nva_profile_not_public"] += 1
-            self._record(Action("skip", qid, self.cfg.props.nva_person_id, str(nid),
-                                "NVA profile not public (401)"), "seen", subject)
-            if self._not_public_in_row >= lim["max_consecutive_not_public"]:
-                raise CircuitOpen(f"{self._not_public_in_row} NVA profiles in a row refused (401/403) - "
-                                  "is NVA blocking the bot?")
+            self._nva_not_public(qid, self.cfg.props.nva_person_id, str(nid), subject)
             return None
         except NvaError as e:
-            self._nva_errors_in_row += 1
-            self.counters["nva_errors"] += 1
-            log.warning("NVA error for person %s: %s", nid, e)
-            if self._nva_errors_in_row >= lim["max_consecutive_nva_errors"]:
-                raise CircuitOpen(f"{self._nva_errors_in_row} NVA errors in a row - NVA may be down")
+            self._nva_error(subject, e)
             return None
-        self._nva_errors_in_row = 0
-        self._not_public_in_row = 0
+        self._nva_ok()
         if person is None:
             self._record(Action("conflict", qid, self.cfg.props.nva_person_id, str(nid),
                                 "NVA person ID not found in NVA"), "seen", subject)
@@ -293,7 +302,16 @@ class Runner:
         for chunk in chunks(candidates, 50):
             entities = self.reader.get_entities([q for q, _ in chunk])
             for qid, orcid in chunk:
-                nid = self.nva.find_person_by_orcid(orcid)
+                try:
+                    nid = self.nva.find_person_by_orcid(orcid)
+                except NvaNotPublic:
+                    self._nva_not_public(qid, self.cfg.props.orcid, orcid, f"ORCID {orcid}",
+                                         "NVA search refused (401/403)")
+                    continue
+                except NvaError as e:
+                    self._nva_error(f"ORCID {orcid}", e)
+                    continue
+                self._nva_ok()
                 if not nid:
                     self.counters["no_nva_person"] += 1
                     continue
@@ -318,22 +336,33 @@ class Runner:
         log.info("works: %d persons, modified since %s, create=%s", len(targets), since or "(any time)", create)
         seen, batch = set(), []
         for nid in targets:
-            for rec in self.nva.publications_by_person(nid, modified_since=since):
-                rid = rec.get("identifier")
-                if not rid or rid in seen:
-                    continue
-                seen.add(rid)
-                batch.append(rec)
-                if len(batch) >= 100:
-                    self._works_batch(batch, create=create)
-                    batch = []
-                if limit and len(seen) >= limit:
-                    break
+            try:
+                for rec in self.nva.publications_by_person(nid, modified_since=since):
+                    self._nva_ok()
+                    rid = rec.get("identifier")
+                    if not rid or rid in seen:
+                        continue
+                    seen.add(rid)
+                    batch.append(rec)
+                    if len(batch) >= 100:
+                        self._works_batch(batch, create=create)
+                        batch = []
+                    if limit and len(seen) >= limit:
+                        break
+                else:
+                    self._nva_ok()
+            except NvaNotPublic:
+                self._nva_not_public(mapping.get(nid, ""), self.cfg.props.nva_person_id, str(nid),
+                                     f"NVA person {nid}", "NVA publications not public (401/403)")
+                continue
+            except NvaError as e:
+                self._nva_error(f"NVA person {nid}", e)
+                continue
             if limit and len(seen) >= limit:
                 break
         if batch:
             self._works_batch(batch, create=create)
-        if incremental and not persons and not limit:
+        if incremental and not persons and not limit and not self.counters["nva_errors"]:
             self.state.set_cursor("works_modified_since", started)
 
     def run_doi_handles(self, institution: Optional[str] = None, since: Optional[str] = None,
@@ -439,15 +468,17 @@ class Runner:
         for qid, e in self.reader.get_entities(candidates).items():
             if not e:
                 continue
-            titles = wb.labels(e) + [v.get("text", "") for v in (wb.main_value(c) for c in wb.claims(e, p.title))
-                                     if isinstance(v, dict)]
+            titles = wb.labels(e) + [v.get("text", "") for c in wb.claims(e, p.title)
+                                     if c.get("rank") != "deprecated" and isinstance((v := wb.main_value(c)), dict)]
             sim = max([s for s in (title_similarity(title, t) for t in titles) if s is not None] or [0])
             if sim < self.ctx.create.duplicate_title_similarity:
                 continue
-            years = {wikidata_year(wb.main_value(c)) for c in wb.claims(e, p.publication_date)} - {None}
+            years = {wikidata_year(wb.main_value(c)) for c in wb.claims(e, p.publication_date)
+                     if c.get("rank") != "deprecated"} - {None}
             if years and year and min(abs(y - year) for y in years) > self.cfg.policy.year_tolerance:
                 continue
-            their_dois = {normalize_doi(wb.main_value(c)) for c in wb.claims(e, p.doi)} - {None}
+            their_dois = {normalize_doi(wb.main_value(c)) for c in wb.claims(e, p.doi)
+                          if c.get("rank") != "deprecated"} - {None}
             if their_dois and my_doi and my_doi not in their_dois:
                 continue  # same title, different paper (e.g. corrigendum)
             return qid
@@ -545,6 +576,7 @@ class Runner:
         mapping = self._load_person_map()
         institutions: Counter = Counter()
         roles: Counter = Counter()
+        role_names: Dict[str, Dict[str, str]] = {}
         for nid in sorted(mapping, key=lambda n: int(n) if n.isdigit() else 0)[:limit or None]:
             for aff in (self._fetch_person(nid, mapping[nid]) or {}).get("affiliations") or []:
                 if aff.get("active") is not True and not self.cfg.policy.add_former_employers:
@@ -552,12 +584,17 @@ class Runner:
                 num = institution_number(aff.get("organization"))
                 if num:
                     institutions[num] += 1
-                label = ((aff.get("role") or {}).get("labels") or {}).get("en")
-                if label:
-                    roles[label.strip()] += 1
+                labels = (aff.get("role") or {}).get("labels") or {}
+                names = {lang: str(labels[lang]).strip() for lang in ("en", "nb", "nn")
+                         if str(labels.get(lang) or "").strip()}
+                primary = names.get("en") or names.get("nb") or names.get("nn")
+                if primary:
+                    key = primary.lower()
+                    roles[key] += 1
+                    role_names.setdefault(key, {}).update(names)
         report_dir = self.cfg.path("report_dir")
         self._write_org_suggestions(institutions, report_dir / "org-items-suggestions.yaml")
-        self._write_position_suggestions(roles, report_dir / "positions-suggestions.yaml")
+        self._write_position_suggestions(roles, role_names, report_dir / "positions-suggestions.yaml")
 
     def _candidates(self, names: Dict[str, str]) -> List[dict]:
         """Search Wikidata for each (language, name); exact label matches first."""
@@ -585,7 +622,16 @@ class Runner:
             if num in known:
                 lines.append(f'"{num}": {known[num]}   # already mapped; {n} affiliations')
                 continue
-            org = self.nva.institution(num) or {}
+            try:
+                org = self.nva.institution(num) or {}
+                self._nva_ok()
+            except NvaNotPublic:
+                self._nva_not_public("", self.cfg.props.employer, num, f"NVA org {num}",
+                                     "NVA organisation not public (401/403)")
+                org = {}
+            except NvaError as e:
+                self._nva_error(f"NVA org {num}", e)
+                org = {}
             labels = org.get("labels") or {}
             names = {lang: labels[lang] for lang in ("nb", "en", "nn") if labels.get(lang)}
             title = labels.get("en") or labels.get("nb") or labels.get("nn") or "?"
@@ -601,17 +647,16 @@ class Runner:
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         log.info("wrote %d institutions to %s", len(counts), out)
 
-    def _write_position_suggestions(self, counts: Counter, out: Path):
+    def _write_position_suggestions(self, counts: Counter, role_names: Dict[str, Dict[str, str]], out: Path):
         known = self.ctx.positions
         lines = ["# NVA role labels (lower case) -> Wikidata item for the position, most frequent first.",
                  "# Open each QID and check it before use; 'null' = no exact match (skipped).",
                  "# Use: point 'positions' in config.yaml to this file, or copy the lines under 'positions:'."]
-        for label, n in counts.most_common():
-            key = label.lower()
+        for key, n in counts.most_common():
             if key in known:
                 lines.append(f'"{key}": {known[key]}   # already mapped; {n} affiliations')
                 continue
-            cands = self._candidates({"en": label})
+            cands = self._candidates(role_names.get(key) or {"en": key})
             exact = [c for c in cands if c["exact"]]
             choice = exact[0]["id"] if len(exact) == 1 else "null"
             options = "; ".join(f"{c['id']} = {c['label']} – {c['description']}" for c in cands[:3]) or "none found"
@@ -633,7 +678,15 @@ class Runner:
         for chunk in chunks(pairs, 50):
             entities = self.reader.get_entities([q for q, _ in chunk])
             for qid, h in chunk:
-                recs = self.nva.find_by_handle(h)
+                try:
+                    recs = self.nva.find_by_handle(h)
+                except NvaNotPublic:
+                    self._nva_not_public(qid, p.handle, h, f"handle {h}", "NVA handle search refused (401/403)")
+                    continue
+                except NvaError as e:
+                    self._nva_error(f"handle {h}", e)
+                    continue
+                self._nva_ok()
                 if not recs:
                     self.counters["handle_not_in_nva"] += 1
                 elif len(recs) > 1:
@@ -673,7 +726,9 @@ class Runner:
             log.info("run %s %s: %s", self.run_id, status, dict(self.counters))
             log.info("report: %s", self.report_path)
             if self.live and self.cfg["stats"]["publish"]:
-                publish_stats(self.cfg, self.state, self.writer)
+                # Never edit the wiki after a kill switch, server lag, circuit breaker, interrupt or error.
+                allow_wiki = status == "completed" or status.startswith("budget")
+                publish_stats(self.cfg, self.state, self.writer if allow_wiki else None)
         return status
 
 

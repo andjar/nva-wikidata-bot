@@ -41,6 +41,16 @@ def date_arg(value: str) -> str:
     return value
 
 
+def non_negative_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("must be an integer") from e
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return n
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="nvabot", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -50,7 +60,7 @@ def main(argv=None) -> int:
 
     def editing(p):
         p.add_argument("--live", action="store_true", help="really edit Wikidata (default: dry run)")
-        p.add_argument("--max-edits", type=int, help="lower the edit budget for this run")
+        p.add_argument("--max-edits", type=non_negative_int, help="lower the edit budget for this run")
         p.add_argument("--limit", type=int, help="process at most N items/records")
         p.add_argument("--max-lag-wait", type=float, metavar="MINUTES",
                        help="how long to wait for Wikidata lag to drop before stopping (default from config)")
@@ -102,7 +112,11 @@ def main(argv=None) -> int:
             from .writer import PywikibotWriter
             writer = PywikibotWriter(cfg["bot"]["site"], cfg["bot"].get("assert_user", True),
                                      cfg["limits"]["write_max_retries"])
-        publish_stats(cfg, State(cfg.path("state_db")), writer)
+        state = State(cfg.path("state_db"))
+        try:
+            publish_stats(cfg, state, writer)
+        finally:
+            state.close()
         log.info("stats written to %s", cfg.path("report_dir") / "stats.json")
         return 0
 
@@ -113,20 +127,23 @@ def main(argv=None) -> int:
     runner = Runner(cfg, args.command, live=getattr(args, "live", False), max_edits=getattr(args, "max_edits", None),
                     max_lag_wait=getattr(args, "max_lag_wait", None))
     log.info("run %s: %s (%s)", runner.run_id, args.command, "LIVE" if runner.live else "dry run")
-    if args.command == "persons":
-        status = runner.execute(runner.run_persons, args.item, args.limit, args.resume)
-    elif args.command == "link-orcid":
-        status = runner.execute(runner.run_link_orcid, args.limit)
-    elif args.command == "works":
-        status = runner.execute(runner.run_works, args.person, args.since, args.incremental, args.limit,
-                                args.create)
-    elif args.command == "doi-handles":
-        status = runner.execute(runner.run_doi_handles, args.institution, args.since, args.year_since,
-                                args.incremental, args.limit)
-    elif args.command in ("suggest-mappings", "suggest-positions", "suggest-orgs"):
-        status = runner.execute(runner.run_suggest_mappings, args.limit)
-    else:
-        status = runner.execute(runner.run_handles, args.limit)
+    try:
+        if args.command == "persons":
+            status = runner.execute(runner.run_persons, args.item, args.limit, args.resume)
+        elif args.command == "link-orcid":
+            status = runner.execute(runner.run_link_orcid, args.limit)
+        elif args.command == "works":
+            status = runner.execute(runner.run_works, args.person, args.since, args.incremental, args.limit,
+                                    args.create)
+        elif args.command == "doi-handles":
+            status = runner.execute(runner.run_doi_handles, args.institution, args.since, args.year_since,
+                                    args.incremental, args.limit)
+        elif args.command in ("suggest-mappings", "suggest-positions", "suggest-orgs"):
+            status = runner.execute(runner.run_suggest_mappings, args.limit)
+        else:
+            status = runner.execute(runner.run_handles, args.limit)
+    finally:
+        runner.state.close()
     # budget reached and server lag are normal stops for a scheduled job, not failures
     return 0 if status == "completed" or status.startswith(("budget", "lagged")) else 1
 

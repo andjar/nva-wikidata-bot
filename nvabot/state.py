@@ -80,3 +80,6 @@ class State:
         self.db.execute("INSERT INTO cursors VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                         (key, str(value)))
         self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()

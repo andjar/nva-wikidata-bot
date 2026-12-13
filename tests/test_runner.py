@@ -351,3 +351,140 @@ def test_waits_until_lag_drops(cfg, monkeypatch):
     r = runner_mod.Runner(cfg, "persons", live=True, max_lag_wait=10)
     assert r.execute(r.run_persons) == "completed"
     assert len(FakeWriter.edits) == 1 and r.counters["lag_waits"] == 2
+
+
+def test_stop_and_lag_never_publish_wiki_stats(cfg):
+    FakeWriter.stop_text = "stop"
+    r = runner_mod.Runner(cfg, "persons", live=True)
+    assert r.execute(r.run_persons).startswith("stopped")
+    assert FakeWriter.edits == [] and FakeWriter.pages == {}
+    assert (Path(cfg.path("report_dir")) / "stats.json").exists()
+
+    FakeWriter.stop_text = "run"
+    FakeReader.lag = 20.0
+    r = runner_mod.Runner(cfg, "persons", live=True, max_lag_wait=0)
+    assert r.execute(r.run_persons).startswith("lagged")
+    assert FakeWriter.edits == [] and FakeWriter.pages == {}
+
+
+def test_local_stop_file_halts_before_edit(cfg):
+    Path(cfg.path("stop_file")).write_text("stop")
+    r = runner_mod.Runner(cfg, "persons", live=True)
+    assert r.execute(r.run_persons).startswith("stopped")
+    assert FakeWriter.edits == [] and FakeWriter.pages == {}
+
+
+def test_max_edits_zero_stops_immediately(cfg):
+    r = runner_mod.Runner(cfg, "persons", live=True, max_edits=0)
+    assert r.execute(r.run_persons).startswith("budget")
+    assert FakeWriter.edits == []
+
+
+def test_nva_errors_in_works_handles_and_link_orcid_are_skipped_not_fatal(cfg, monkeypatch):
+    # works: error on 11111, success on 15120 -> 15120 still processed, incremental cursor NOT advanced
+    def pubs(self, pid, modified_since=None):
+        if pid == "11111":
+            raise NvaError("NVA 502")
+        return [copy.deepcopy(RECORD)]
+
+    monkeypatch.setattr(FakeNva, "publications_by_person", pubs)
+    r = runner_mod.Runner(cfg, "works", live=False)
+    assert r.execute(r.run_works, incremental=True) == "completed"
+    assert r.counters["nva_errors"] == 1
+    assert "planned,Q100,add_claim,P1184" in r.report_path.read_text()
+    assert r.state.get_cursor("works_modified_since") is None
+
+    # handles: error on one handle, success on the next
+    monkeypatch.setattr(FakeSparql, "select_all",
+                        lambda self, q, eps: [{"item": "Q100", "h": "11250/bad"},
+                                              {"item": "Q100", "h": "11250/3093139"}], raising=False)
+
+    def by_handle(self, h):
+        if h == "11250/bad":
+            raise NvaError("NVA 503")
+        return [copy.deepcopy(RECORD)]
+
+    monkeypatch.setattr(FakeNva, "find_by_handle", by_handle, raising=False)
+    r = runner_mod.Runner(cfg, "handles", live=False)
+    assert r.execute(r.run_handles) == "completed"
+    assert r.counters["nva_errors"] == 1
+    assert "planned,Q100,add_claim,P577" in r.report_path.read_text()
+
+    # link-orcid: error on one ORCID, success on the next
+    FakeReader.entities["Q5000"] = entity("Q5000", [claim(wb.item_snak("P31", "Q5")),
+                                                    claim(wb.string_snak("P496", "0000-0002-1825-0097"))])
+    monkeypatch.setattr(FakeSparql, "select",
+                        lambda self, q, ep="main": [{"item": "Q5001", "orcid": "0000-0002-1694-233X"},
+                                                    {"item": "Q5000", "orcid": "0000-0002-1825-0097"}], raising=False)
+    monkeypatch.setattr(FakeReader, "nva_person_map", lambda self, prop: ({}, []))
+
+    def by_orcid(self, orcid):
+        if orcid == "0000-0002-1694-233X":
+            raise NvaError("NVA 500")
+        return "15120"
+
+    monkeypatch.setattr(FakeNva, "find_person_by_orcid", by_orcid, raising=False)
+    r = runner_mod.Runner(cfg, "link-orcid", live=False)
+    assert r.execute(r.run_link_orcid) == "completed"
+    assert r.counters["nva_errors"] == 1
+    assert "planned,Q5000,add_claim,P2287,15120" in r.report_path.read_text()
+
+
+def test_suggest_mappings_supports_norwegian_roles_and_org_errors(cfg, monkeypatch):
+    p_nb = copy.deepcopy(PERSON)
+    p_nb["affiliations"][0]["role"]["labels"] = {"nb": "Førsteamanuensis"}
+    monkeypatch.setattr(FakeNva, "person", lambda self, pid: copy.deepcopy(p_nb) if pid == "15120" else None)
+
+    def inst(self, num):
+        if num == "185":
+            raise NvaError("NVA 500")
+        return {"labels": {"en": "Other Org"}}
+
+    monkeypatch.setattr(FakeNva, "institution", inst, raising=False)
+    hits = {"Førsteamanuensis": [{"id": "Q12345", "label": "førsteamanuensis", "description": "akademisk tittel"}]}
+    monkeypatch.setattr(FakeReader, "search_entities",
+                        lambda self, text, lang="en", limit=3: hits.get(text, []), raising=False)
+    r = runner_mod.Runner(cfg, "suggest-mappings", live=False)
+    assert r.execute(r.run_suggest_mappings) == "completed"
+    assert r.counters["nva_errors"] == 1
+    report = Path(cfg.path("report_dir"))
+    orgs = yaml.safe_load((report / "org-items-suggestions.yaml").read_text())
+    assert orgs == {"185": None}
+    positions = yaml.safe_load((report / "positions-suggestions.yaml").read_text())
+    assert positions == {"førsteamanuensis": "Q12345"}
+
+
+def test_config_rejects_unknown_keys_and_bad_limits(cfg):
+    cfg_path = cfg.base_dir / "config.yaml"
+    base = yaml.safe_load(cfg_path.read_text())
+
+    bad_policy = copy.deepcopy(base)
+    bad_policy["policy"]["add_employers"] = True
+    cfg_path.write_text(yaml.safe_dump(bad_policy))
+    with pytest.raises(Exception, match="unknown policy keys"):
+        Config.load(str(cfg_path))
+
+    bad_prop = copy.deepcopy(base)
+    bad_prop["wikidata"]["properties"]["not_a_prop"] = "P1"
+    cfg_path.write_text(yaml.safe_dump(bad_prop))
+    with pytest.raises(Exception, match="unknown wikidata.properties keys"):
+        Config.load(str(cfg_path))
+
+    bad_limit = copy.deepcopy(base)
+    bad_limit["limits"]["max_failure_ratio"] = 0
+    cfg_path.write_text(yaml.safe_dump(bad_limit))
+    with pytest.raises(Exception, match="max_failure_ratio"):
+        Config.load(str(cfg_path))
+
+
+def test_review_wikitext_escapes_nowiki_and_newlines(tmp_path):
+    from nvabot import stats as statsmod
+
+    state = State(tmp_path / "state.sqlite")
+    state.add_review("Q1", "conflict", "P1476", "a|b</nowiki>\nc", "line1\nline2|x", "sub|1\n2")
+    text = statsmod.review_wikitext(state, 50)
+    state.close()
+    assert "<nowiki>a|b&lt;/nowiki> c</nowiki>" in text
+    assert "{{!}}" not in text.split("<nowiki>")[1].split("</nowiki>")[0]
+    assert "line1 line2{{!}}x" in text
+    assert "sub{{!}}1 2" in text

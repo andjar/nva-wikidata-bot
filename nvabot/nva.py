@@ -43,6 +43,8 @@ def person_id_from_uri(uri) -> Optional[str]:
 
 def institution_number(org_uri) -> Optional[str]:
     """'.../cristin/organization/185.53.44.12' -> '185' (top-level institution)."""
+    if isinstance(org_uri, dict):
+        org_uri = org_uri.get("id")
     if not org_uri:
         return None
     m = re.search(r"(\d+)(?:\.\d+){0,3}/?$", str(org_uri))
@@ -123,8 +125,11 @@ class NvaClient:
             time.sleep(wait)
         self._last = time.monotonic()
         self.requests_made += 1
-        r = self.session.get(url, params=params, timeout=self.timeout,
-                             headers={"Accept": "application/json"})
+        try:
+            r = self.session.get(url, params=params, timeout=self.timeout,
+                                 headers={"Accept": "application/json"})
+        except requests.RequestException as e:
+            raise NvaError(f"NVA request failed for {url}: {e}") from e
         if r.status_code in (404, 410):
             return None
         if r.status_code in (401, 403):

@@ -193,12 +193,22 @@ LEXVO_TO_WIKIDATA = {
 }
 
 
+NON_TERM_LANGUAGES = frozenset({"no"})
+
+
 def lexvo_to_wikidata(uri: Optional[str]) -> Optional[str]:
     """'http://lexvo.org/id/iso639-3/eng' -> 'en' (None when unknown)."""
     if not uri or not isinstance(uri, str):
         return None
     code = uri.rstrip("/").rsplit("/", 1)[-1].lower()
     return LEXVO_TO_WIKIDATA.get(code)
+
+
+def label_language(lang: Optional[str], fallback: str = "mul") -> str:
+    """Wikidata term language code for labels (maps monolingual-only codes like 'no' to fallback)."""
+    if not lang or lang in NON_TERM_LANGUAGES:
+        return fallback
+    return lang
 
 
 # --------------------------------------------------------------------------- Dates

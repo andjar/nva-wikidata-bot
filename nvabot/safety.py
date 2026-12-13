@@ -74,6 +74,8 @@ class Safety:
             raise StopRequested("new message on the bot's talk page")
 
     def before_edit(self) -> None:
+        if os.path.exists(self.stop_file):
+            raise StopRequested(f"local stop file {self.stop_file} exists")
         if self.edits >= self.max_edits:
             raise BudgetExhausted(f"edit budget of {self.max_edits} reached")
         if self.attempts and self.attempts % self.check_every == 0:
